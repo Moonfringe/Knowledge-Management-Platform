@@ -4,7 +4,7 @@
 
 **FastAPI + SQLAlchemy 2.0（异步）+ MySQL 8 + Alembic**，全异步实现。
 
-> 学习项目，按周迭代。当前进度：第 11 周完成（数据模型 + 全部 CRUD 接口 + 用户注册/登录 + JWT 鉴权 + 统一错误响应 + 接口测试全覆盖）。
+> 学习项目，按周迭代。当前进度：第 12 周完成（数据模型 + 全部 CRUD 接口 + 用户注册/登录 + JWT 鉴权 + 统一错误响应 + 接口测试全覆盖 + Docker 容器化 + 部署到云服务器）。
 
 ---
 
@@ -25,6 +25,7 @@
 | PyJWT | 2.15 | 签发 / 校验 JWT（包名 `PyJWT`，import 写 `jwt`） |
 | python-multipart | 0.0.34 | `OAuth2PasswordRequestForm` 解析 form 表单必需 |
 | coverage | 7.17 | 覆盖率统计，需 `--concurrency=greenlet`（见「测试与覆盖率」） |
+| Docker / Compose | 29.10 / v2 | 镜像构建与多容器编排（见「部署」） |
 
 > `cryptography` 不是可选项。MySQL 8 默认认证方式在非 TLS 连接下需要 RSA 加密，缺少它会报
 > `RuntimeError: 'cryptography' package is required for caching_sha2_password auth methods`。
@@ -91,8 +92,201 @@ uvicorn main:app --reload
 - 健康检查：http://127.0.0.1:8000/health
 
 > `.env` 是相对**当前工作目录**查找的，必须从项目根启动。
-> 若后续改为从其他目录启动或容器化，需把 `app/config.py` 里的 `env_file` 改成
-> `Path(__file__).resolve().parent.parent / ".env"`。
+> 容器里没有 `.env`（已被 `.dockerignore` 排除），pydantic-settings 找不到文件时**静默忽略**，
+> 转而读环境变量——所以 compose 用 `environment` 注入的值能正常生效，`env_file` 的路径不用改。
+
+---
+
+## 部署
+
+本地开发按上面的「快速开始」，容器化运行用 `compose.yaml`。两者唯一的差别是**数据库地址**：
+
+| | 本地开发 | compose |
+|---|---|---|
+| 数据库在哪 | 宿主机的 MySQL | `mysql` 容器 |
+| `DATABASE_URL` 主机名 | `127.0.0.1` | `mysql`（服务名即 DNS 名） |
+
+`compose.yaml` 用 `environment` 覆盖 `DATABASE_URL`，而 `environment` 的优先级高于 `env_file`，
+所以**同一份 `.env` 在两种场景下都能用**，不用改来改去。
+
+### 1. 本地跑 compose
+
+```bash
+docker compose up -d
+docker compose ps                          # mysql 要显示 (healthy)
+docker compose exec api alembic upgrade head
+```
+
+- 接口文档：http://127.0.0.1:8000/docs
+- 停止并保留数据：`docker compose down`
+- **`down -v` 会连命名卷一起删**，数据全丢
+
+### 2. 部署到服务器
+
+以腾讯云轻量 2核4G / Ubuntu 24.04 为例。
+
+**① 装 Docker**
+
+`get.docker.com` 在国内经常报 `curl: (35) Recv failure: Connection reset by peer`，改用镜像站：
+
+```bash
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://mirrors.cloud.tencent.com/docker-ce/linux/ubuntu/gpg \
+  -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
+https://mirrors.cloud.tencent.com/docker-ce/linux/ubuntu noble stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io \
+  docker-buildx-plugin docker-compose-plugin
+```
+
+`noble` 是 Ubuntu 24.04 的代号（`lsb_release -cs` 可查）。`chmod a+r` 不能漏——apt 以 `_apt`
+用户身份读公钥，权限不够会报 `NO_PUBKEY`。
+
+**② 配镜像加速**
+
+```bash
+sudo mkdir -p /etc/docker
+sudo tee /etc/docker/daemon.json > /dev/null <<'EOF'
+{
+  "registry-mirrors": ["https://mirror.ccs.tencentyun.com"]
+}
+EOF
+sudo systemctl daemon-reload && sudo systemctl restart docker
+```
+
+`mirror.ccs.tencentyun.com` 是腾讯云内网源，走内网不计流量。换其他厂商就用公共的
+`https://docker.m.daocloud.io`。验证：`docker info | tail -8` 末尾出现 `Registry Mirrors:`。
+
+**③ 免 sudo 用 docker**
+
+```bash
+sudo usermod -aG docker $USER
+newgrp docker
+```
+
+`-aG` 里的 `a` 不能省，写成 `-G` 会覆盖已有组。
+
+**④ 拉代码、建 `.env`**
+
+```bash
+git clone https://github.com/Moonfringe/Knowledge-Management-Platform.git
+cd Knowledge-Management-Platform
+cat > .env <<'EOF'
+DATABASE_URL=mysql+aiomysql://root:your_password@127.0.0.1:3306/knowledge_management?charset=utf8mb4
+SECRET_KEY=...
+MYSQL_ROOT_PASSWORD=your_password
+EOF
+```
+
+三个变量分别被谁读，值得分清：
+
+| 变量 | 读取方 | 用途 |
+|---|---|---|
+| `DATABASE_URL` | pydantic `Settings` | 本地裸跑用；容器里被 compose 覆盖成 `@mysql:3306` |
+| `SECRET_KEY` | pydantic `Settings` | JWT 签名，缺失直接 `ValidationError` 启动失败 |
+| `MYSQL_ROOT_PASSWORD` | **compose 变量插值** | 同时决定 MySQL 的 root 密码和 api 连接串里的密码 |
+
+`MYSQL_ROOT_PASSWORD` **不要写进 `Settings` 类**：应用用不到它（连库靠 `DATABASE_URL`），
+写进去只会多一个必填项——哪天服务器上的 `.env` 少这行，应用会崩，而它根本不需要这个值。
+
+> **坑**：一定要在服务器上用 `cat > .env <<'EOF'` 新建，不要从 Windows 传文件上去。
+> Windows 的 CRLF 会让每行末尾多一个不可见的 `\r`，表现是密码看起来完全正确、但连接一直失败，
+> 报错信息里看不出任何异常。
+
+**⑤ 启动**
+
+```bash
+docker compose up -d --build
+docker compose ps                          # api 是 Up，mysql 是 Up (healthy)
+docker compose exec api alembic upgrade head
+```
+
+**迁移这步不能漏。** 服务器上是全新的空 MySQL，只有库没有表，不跑迁移注册接口直接 500。
+`/docs` 能打开不代表没问题——那个页面不查库。
+
+`up` 会拉基础镜像并构建，2核5M 的机器上 5–10 分钟是正常的，`pip install` 那步长时间没输出
+不代表卡死，不要 Ctrl+C。
+
+**⑥ 开放端口**
+
+轻量应用服务器在控制台里叫**「防火墙」**（不是「安全组」，那是 CVM/ECS 的说法），默认只开
+22 / 80 / 443。要手动加一条：
+
+| 协议 | 端口 | 来源 |
+|---|---|---|
+| TCP | 8000 | 0.0.0.0/0 |
+
+「应用类型」必须选**自定义**，否则端口框是灰的、锁死成 `1-65535`（等于全开）。
+SSH 那条 22 端口不要动。
+
+### 3. 更新已部署的代码
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+只有 `COPY . .` 那一层会重建（几百 KB），`pip install` 层命中缓存。改了 `requirements.txt`
+才会重装依赖。**如果这次包含迁移，再跑一次 `alembic upgrade head`。**
+
+### 4. 备份与恢复
+
+```bash
+# 备份
+docker compose exec -T mysql sh -c \
+  'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" knowledge_management' \
+  > ~/backups/backup_$(date +%F).sql
+
+# 恢复
+docker compose exec -T mysql sh -c \
+  'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" knowledge_management' \
+  < ~/backups/backup_2026-12-09.sql
+```
+
+`-T` 不能省：不加的话 compose 会分配 TTY，换行符被改成 `\r\n`，SQL 文件里混进一堆 `\r`，
+恢复时报语法错误。
+
+**备份文件不要放在项目目录**：里面有 `users.password_hash`，放在项目里容易被 `git add .` 带进仓库。
+
+导出后验证完整性，避免「看起来成功、实际是空文件」：
+
+```bash
+grep -c "CREATE TABLE" backup_*.sql    # 应为 5（五张表）
+grep -c "INSERT INTO"  backup_*.sql    # 每张有数据的表一条语句
+grep -c $'\r'          backup_*.sql    # 应为 0
+```
+
+### 5. 容器化的三个坑
+
+**① 时区差 8 小时**
+
+`python:3.13-slim` 默认 UTC，而模型里用的是 `datetime.now()`（读进程所在系统的本地时区）。
+结果写入的 `created_at` 比本地时间少 8 小时。**这个问题本地开发永远暴露不出来**——Windows 上
+系统就是 CST，一进容器才出现。
+
+解法是给 api 和 mysql 都设 `TZ: Asia/Shanghai`（容器已自带 tzdata，不用额外装）。
+
+> 更规范的做法是统一用 UTC 存储、展示时再转本地时区，但那要改 Pydantic 序列化和前端展示，
+> 留到真需要跨时区时再做。
+
+**② `.env` 不能打进镜像**
+
+`.env` 必须写进 `.dockerignore`。一旦被 `COPY . .` 带进镜像，密码就永久留在镜像层里，
+`docker history` 能挖出来，后面用 `RUN rm` 也删不掉。正确做法是运行时注入（`--env-file`
+或 compose 的 `env_file`）。
+
+**③ `DATETIME` 只精确到秒**
+
+`POST /notes` 返回的 `created_at` 带微秒，`GET /notes` 返回的不带。原因是 MySQL `DATETIME`
+不指定 `fsp` 时精度为秒，入库即截断；而 POST 返回的是 **commit 前的内存对象**
+（`expire_on_commit=False` 使对象不失效、不会重新查库），GET 则是新查询、从库里读。
+
+不是 bug，是精度限制。
 
 ---
 
@@ -287,6 +481,10 @@ users ──1:N──> notes ──┐
 ```
 Knowledge_Management/
 ├── main.py                  # FastAPI 入口，注册异常处理器 + 挂载 api_router + /health
+├── requirements.txt         # 只锁直接依赖，每项带注释说明用途
+├── Dockerfile               # python:3.13-slim，依赖层与代码层分开以命中缓存
+├── .dockerignore            # 排除 .venv / .git / .env / docs / 测试产物
+├── compose.yaml             # api + mysql 编排，命名卷持久化，healthcheck 控制启动顺序
 ├── alembic.ini
 ├── alembic/
 │   ├── env.py               # 异步迁移环境
@@ -485,6 +683,7 @@ Note.tags.any(Tag.name == tag)
 | token 签发后无法主动失效 | 退出登录或改密码后，旧 token 在 60 分钟内仍有效 | 加黑名单（存 Redis）或短期 access + refresh token 双 token |
 | 500 的响应体是固定文案 | 客户端看到的信息量为零，定位问题只能翻服务端日志 | 需要时在响应里带 `trace_id`，与日志关联 |
 | `/health` 不返回版本信息 | 服务跑的是旧代码时探活照样返回 200，测试脚本分辨不出来 | `/health` 带上 commit hash 或启动时间 |
+| `DATETIME` 只精确到秒 | `POST /notes` 返回带微秒、`GET /notes` 不带，看起来不一致 | 需要毫秒时改用 `DATETIME(6)`，并加一条迁移 |
 
 ### 清理测试残留
 
@@ -509,7 +708,7 @@ DELETE FROM tags WHERE name LIKE 'zz\_new\_%' OR name LIKE 'zz\_dup\_%';
 
 - [x] 第 10 周：数据模型、迁移、六个 CRUD 接口 + 标签计数
 - [x] 第 11 周：用户注册 / 登录、bcrypt 密码哈希、JWT 鉴权，替换 `get_current_user_id`；所有权校验抽成依赖；全局异常处理与统一错误响应
-- [ ] 第 12 周：Dockerfile + docker-compose（MySQL + 应用），注意显式安装 `cryptography`
+- [x] 第 12 周：Dockerfile + docker-compose（MySQL + 应用），已部署到腾讯云轻量（2核4G / Ubuntu 24.04），公网可访问
 - [ ] 第 13 周：Streamlit 前端
 
 ---
