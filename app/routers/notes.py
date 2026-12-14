@@ -7,6 +7,7 @@ from app.schemas import NoteDetail, NoteCreate, NotePage, NoteUpdate, NoteTagsUp
 from app.models import Note, Tag
 from app.services import get_or_create_tags
 from sqlalchemy import func, or_, select
+from sqlalchemy.orm import load_only
 
 from datetime import datetime
 
@@ -61,7 +62,23 @@ async def get_notes(
         conditions.append(Note.tags.any(Tag.name == tag))
     total = await db.scalar(select(func.count()).select_from(Note).where(*conditions))
     items = await db.scalars(
-        select(Note).where(*conditions)
+        select(Note)
+        # 列表只返回摘要（NoteListItem 不含 content），content 是 mediumtext，
+        # MySQL 对它做行外存储，读出来要额外的随机 IO。用 load_only 把这一列
+        # 从 SELECT 里摘掉，省下的是数据库读取，不只是传输量。
+        # 注意两点：
+        #   1. Note.tags 是 relationship，不受 load_only 影响，仍按 lazy="selectin" 加载
+        #   2. load_only 排除的列会变成「延迟加载」，异步下访问它会抛 MissingGreenlet，
+        #      所以序列化必须只碰 NoteListItem 声明过的字段
+        .options(load_only(
+            Note.id,
+            Note.title,
+            Note.created_at,
+            Note.updated_at,
+            Note.is_pinned,
+            Note.is_archived,
+        ))
+        .where(*conditions)
         # id.desc() 是兜底：updated_at 精度只到秒，同一秒内多条记录的顺序由数据库决定，
         # 而 OFFSET 分页要求排序完全确定，否则翻页会重复或漏掉记录
         .order_by(Note.is_pinned.desc(), Note.updated_at.desc(), Note.id.desc())
