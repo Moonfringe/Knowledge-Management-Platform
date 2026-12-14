@@ -667,6 +667,31 @@ Note.tags.any(Tag.name == tag)
 
 值得记一笔的是**这种缺陷测不出来**：MySQL 上"未定义顺序"往往恰好等于主键顺序，你写不出一条能稳定复现的红。所以它只能靠"加约束"消除，不能靠"加断言"验证——`test_api.py` 里的分页断言只能证明"现在不重叠"，证明不了"当初为什么会重叠"。
 
+### 18. 列表查询用 `load_only` 跳过 `content`
+
+`GET /notes` 返回的是 `NoteListItem`（不含 `content`），但查询原本写的是 `select(Note)`——**SQL 把 `content` 一起查了出来**，只是 Pydantic 在序列化时丢掉了它。省下的是传输量，没省下数据库读取。
+
+`content` 是 `MEDIUMTEXT`，MySQL 对超长文本做**行外存储**：主行只留 20 字节指针，真实内容放在溢出页。读它要多一次随机 IO，而列表页一次取 20 条。
+
+改成：
+
+```python
+select(Note).options(load_only(
+    Note.id, Note.title, Note.created_at,
+    Note.updated_at, Note.is_pinned, Note.is_archived,
+))
+```
+
+编译后的 SELECT 从 8 列降到 6 列，`content` 与 `user_id` 都不再读取（后者 `NoteListItem` 也不需要）。
+
+两个容易踩的点：
+
+**① `load_only` 不影响 relationship。** `Note.tags` 仍按 `lazy="selectin"` 自动加载，不用写进 `load_only` 的列表里。
+
+**② 被排除的列会变成"延迟加载"。** 异步环境下访问它抛 `MissingGreenlet`。所以序列化必须只碰 `NoteListItem` 声明过的字段——这是一条**隐式约束**，以后改 schema 想给列表加字段时，要同步改 `load_only`，不能直接访问对象属性。
+
+而 `where(Note.content.contains(keyword))` 不受影响：SQL 层的列引用不依赖对象有没有加载，所以按正文搜索照常命中。
+
 ---
 
 ## 已知局限
