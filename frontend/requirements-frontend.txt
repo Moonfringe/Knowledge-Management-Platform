@@ -1,0 +1,13 @@
+# 个人知识管理平台 —— 前端依赖
+# 安装：pip install -r frontend/requirements-frontend.txt
+# Python 3.13
+
+# 故意和后端 requirements.txt 分开：
+# streamlit 会连带装 altair / pandas / pyarrow / protobuf，装完三四百 MB。
+# 合进后端那份，API 镜像会从 75MB 涨到 400MB 以上，每次部署都多拉几百 MB。
+# 前端服务（第 13 周之后进 compose）单独一个容器，各装各的。
+
+streamlit==1.68.0
+# 只用到 requests 的同步客户端。留它是因为 streamlit 自己也会依赖 requests，
+# 但显式写出来才能锁版本，避免哪天 st 升级把 requests 顺带换掉。
+requests==2.34.2
