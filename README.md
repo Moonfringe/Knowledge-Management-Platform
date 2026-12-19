@@ -1,10 +1,11 @@
 # 个人知识管理平台
 
-一个笔记 + 标签管理的 RESTful 后端服务。支持笔记的增删改查、置顶与归档、关键词搜索、标签筛选，以及标签维度的笔记计数。
+一个笔记 + 标签管理的全栈学习项目：**FastAPI 后端**（RESTful API + JWT 鉴权）+ **Streamlit 前端**（Web 界面）。
+支持笔记的增删改查、置顶与归档、关键词搜索、标签筛选，以及标签维度的笔记计数。
 
-**FastAPI + SQLAlchemy 2.0（异步）+ MySQL 8 + Alembic**，全异步实现。
+后端 **FastAPI + SQLAlchemy 2.0（异步）+ MySQL 8 + Alembic**，全异步实现；前端 **Streamlit**，通过 `requests` 调后端接口。
 
-> 学习项目，按周迭代。当前进度：第 12 周完成（数据模型 + 全部 CRUD 接口 + 用户注册/登录 + JWT 鉴权 + 统一错误响应 + 接口测试全覆盖 + Docker 容器化 + 部署到云服务器）。
+> 学习项目，按周迭代。当前进度：第 13 周完成（Streamlit 前端打通登录与笔记增删改查），第 14 周做测试迁移与收尾。
 
 ---
 
@@ -25,7 +26,11 @@
 | PyJWT | 2.15 | 签发 / 校验 JWT（包名 `PyJWT`，import 写 `jwt`） |
 | python-multipart | 0.0.34 | `OAuth2PasswordRequestForm` 解析 form 表单必需 |
 | coverage | 7.17 | 覆盖率统计，需 `--concurrency=greenlet`（见「测试与覆盖率」） |
+| pytest | 9.2 | 测试框架：单元测试 + 接口集成测试（见「测试与覆盖率」） |
+| httpx | 0.28 | 测试里打真实服务的同步客户端（不用 FastAPI 的 `TestClient`，原因见开发备注） |
 | Docker / Compose | 29.10 / v2 | 镜像构建与多容器编排（见「部署」） |
+| Streamlit | 1.68 | 前端界面（登录/注册、列表与详情两栏），依赖见 `frontend/requirements-frontend.txt` |
+| requests | 2.34 | 前端调后端 API（`trust_env=False` 绕开本机代理） |
 
 > `cryptography` 不是可选项。MySQL 8 默认认证方式在非 TLS 连接下需要 RSA 加密，缺少它会报
 > `RuntimeError: 'cryptography' package is required for caching_sha2_password auth methods`。
@@ -94,6 +99,22 @@ uvicorn main:app --reload
 > `.env` 是相对**当前工作目录**查找的，必须从项目根启动。
 > 容器里没有 `.env`（已被 `.dockerignore` 排除），pydantic-settings 找不到文件时**静默忽略**，
 > 转而读环境变量——所以 compose 用 `environment` 注入的值能正常生效，`env_file` 的路径不用改。
+
+### 6. 启动前端（可选）
+
+前端依赖单独放在 `frontend/requirements-frontend.txt`，**不要和后端装进同一个环境镜像**：
+streamlit 会连带装 pandas / pyarrow 等，合在一起 API 镜像会从 75MB 涨到 400MB 以上。
+
+```bash
+pip install -r frontend/requirements-frontend.txt
+streamlit run frontend/app.py
+```
+
+- 打开 http://localhost:8501 ，**先确保后端已在 8000 端口跑着**
+- 前端默认连 `http://127.0.0.1:8000`，可用环境变量 `KM_API_BASE` 改成别的地址（如 `http://api:8000`）
+
+界面包含：注册 / 登录、侧边栏搜索与筛选、笔记列表（分页）、详情查看、新建 / 编辑 / 删除、置顶与归档、标签编辑。
+写操作全部包在 `st.form` 里，只有点提交按钮才发请求——原因见 `frontend/app.py` 开头的注释（Streamlit 每次交互会重跑整个脚本）。
 
 ---
 
@@ -390,33 +411,58 @@ body 整体不是合法 JSON 时 `field` 为 `"body"`。
 
 ## 测试与覆盖率
 
-两个脚本，用 `httpx` 打真实 `uvicorn`。**不能用 `TestClient`**，原因见文末开发备注。
+`tests/` 下共 **49 条** pytest 用例，分三层。集成测试用 `httpx` 打真实 `uvicorn`，
+**不能用 `TestClient`**，原因见文末开发备注。
 
-```bash
-# 终端 1：起服务（要统计覆盖率时不要带 --reload）
+| 文件 | 类型 | 条数 | 要先起服务 |
+|---|---|---|---|
+| `tests/test_security.py` | 单元测试：bcrypt 哈希、JWT 签发与解析（纯函数） | 13 | 否 |
+| `tests/test_notes_api.py` | 接口集成测试：单身份调接口，看返回对不对（含 401 / 422 / 404、参数边界） | 28 | 是 |
+| `tests/test_authz.py` | 越权测试：**B 持合法 token 打 A 的资源**，应读不到、改不了、删不掉 | 8 | 是 |
+
+```powershell
+# 只跑单元测试：不用起服务
+.venv\Scripts\python -m pytest tests/test_security.py -v
+
+# 终端 1：起后端（要统计覆盖率时不要带 --reload）
 .venv\Scripts\python -m uvicorn main:app
 
-# 终端 2
-.venv\Scripts\python scripts/test_api.py     # 34 条：单身份接口行为
-.venv\Scripts\python scripts/test_authz.py   # 15 条：双身份越权
+# 终端 2：全部 49 条
+.venv\Scripts\python -m pytest -v
 ```
 
-| 脚本 | 主题 | 断言数 | 退出码 |
-|---|---|---|---|
-| `test_api.py` | 一个用户调接口，看返回对不对（含 401 / 422 / 404、参数边界） | 34 | `0` 全过；`1` 有用例失败或服务没起 |
-| `test_authz.py` | **B 持合法 token 打 A 的资源**，应读不到、改不了、删不掉 | 15 | 同上 |
+常用参数：`-k pagination` 只跑名字含关键字的；`-x` 第一条失败就停；
+`--setup-show tests/test_notes_api.py::test_list_notes` 打印每条 fixture 的 SETUP / TEARDOWN 顺序。
+
+`pytest.ini` 里两行配置别删：
+
+- `testpaths = tests` —— 只收集 `tests/`。`scripts/` 只放探针等一次性脚本，别往里放 `test_*.py`；
+  否则其中若带模块级 `asyncio.run(...)`，pytest 一启动就会把它整段执行一遍
+- `pythonpath = .` —— 把项目根加入 `sys.path`，否则 `tests/` 里 `from app.security import ...` 会 `ModuleNotFoundError`
+
+### `tests/conftest.py`：共享夹具
+
+- **`anon_client`（session）**：未带 token 的客户端，开跑前先 GET `/health`。服务没起就
+  `pytest.exit(..., returncode=1)`——不用 assert，否则几十条用例会挨个报 setup error，满屏红看不出真因
+- **`user_client` / `other_client`（session）**：用户 A、B 各一个客户端。幂等注册（已存在忽略 409）+ 各只登录一次，
+  token 写进 client 的默认 header。客户端用**同步** `httpx.Client`：被测的是服务端，同步异步没区别，
+  而 `pytest-asyncio` 每个用例新 event loop 会带来 fixture 作用域问题
+- **`make_note`（function）**：工厂函数，`yield` 出 `_make(title, content, tags)`；创建后记下 id，
+  用例结束（不管成败）逐条 DELETE，404 忽略。测试之间**不共享 note_id**，任意一条可单跑、乱序跑
 
 ### 越权测试的三个设计点
 
-- **两个 `httpx.AsyncClient` 各持一个 token**，不靠切换 header。这批断言的核心动作是"B 打完 404 之后 A 再查一遍"，一个 client 就得来回改 header，改错一次整批测试假绿，而且假绿得毫无痕迹。
+- **两个同步 `httpx.Client` 各持一个 token**，不靠切换 header。这批用例的核心动作是"B 打完 404 之后 A 再查一遍"，一个 client 就得来回改 header，改错一次整批测试假绿，而且假绿得毫无痕迹。
 - **B 自己也建一条笔记和一个标签**。否则 B 的列表本来就空，"看不到 A 的笔记"这条恒真——这就是"空数据让断言恒真"的坑，第 10 周已经踩过一次。
 - **每条 404 后跟一次 A 视角复查**。404 只证明接口返回了 404，不证明数据没被改：请求可能写完半条记录才撞上 404。**断言 404 是断言接口行为，断言数据没变才是断言安全。**
 
-第 4 条（删除）还要额外断言"A 自己删返回 204"这个前提。实测过：当前提不成立时，"A 删掉后 B 再删仍是 404"会**虚假通过**——因为它通过的理由（笔记确实不存在）和它想验证的性质（不是你的就删不掉）毫无关系。
+删除那条用例（`test_b_delete_after_a_deleted_still_404`）还要额外断言"A 自己删返回 204"这个前提。实测过：当前提不成立时，"A 删掉后 B 再删仍是 404"会**虚假通过**——因为它通过的理由（笔记确实不存在）和它想验证的性质（不是你的就删不掉）毫无关系。
 
 ### 断言的可信度靠变异验证
 
-覆盖率不回答"断言能不能守住"，只回答"代码跑过没有"。验证方法是**把实现改坏，看测试红不红**：
+覆盖率不回答"断言能不能守住"，只回答"代码跑过没有"。验证方法是**把实现改坏，看测试红不红**。
+下表是迁移到 pytest 之前、对旧 check 脚本（15 条越权断言，已删除）做的验证；合并成 8 条用例后条数口径变了，
+但方法不变——改坏 `get_owned_note` 再跑 `pytest tests/test_authz.py`，必须能看到红：
 
 | 改动 | 结果 | 说明 |
 |---|---|---|
@@ -426,13 +472,14 @@ body 整体不是合法 JSON 时 `field` 为 `"body"`。
 
 **红 0 条 = 这批测试没写**。反过来，改坏一次只红一条、或红的理由需要看日志才猜得出来，说明断言的 `detail` 没写实际值。
 
-同一套 15 条在两个变异下失败理由不同（`A 的笔记仍然存在` 一次实际值是 404，一次是 500），所以 `detail` 必须带"期望 X，实际 Y"，不能只写"失败"。
+同一套 15 条在两个变异下失败理由不同（一次是复查接口拿到 404，一次是 500），所以断言信息必须能看出期望与实际：
+迁移到 pytest 后靠断言重写自动打印两边的值；自己额外写消息时也要带"期望 X，实际 Y"，不能只写"失败"。
 
 ### 覆盖率怎么跑
 
 ```bash
 .venv\Scripts\python -m coverage run --branch --concurrency=greenlet --source=app -m uvicorn main:app
-# 另开终端跑完两个脚本，回终端 1 按 Ctrl+C
+# 另开终端跑完 pytest（tests/test_security.py 那 13 条在测试进程里跑，不计入服务端覆盖率），回终端 1 按 Ctrl+C
 .venv\Scripts\python -m coverage report -m
 .venv\Scripts\python -m coverage html      # 生成 htmlcov/index.html，红色行 = 未覆盖
 ```
@@ -441,7 +488,7 @@ body 整体不是合法 JSON 时 `field` 为 `"body"`。
 
 `.coverage` 和 `htmlcov/` 已在 `.gitignore` 里。
 
-当前：**315 条语句 / 34 个分支 / 100%**。
+当前：**316 条语句 / 34 个分支 / 100%**。
 
 其中有四处 `# pragma` 排除，都是单进程测试造不出来的**防御性分支**，不是死代码：
 
@@ -481,7 +528,7 @@ users ──1:N──> notes ──┐
 ```
 Knowledge_Management/
 ├── main.py                  # FastAPI 入口，注册异常处理器 + 挂载 api_router + /health
-├── requirements.txt         # 只锁直接依赖，每项带注释说明用途
+├── requirements.txt         # 后端直接依赖，每项带注释说明用途
 ├── Dockerfile               # python:3.13-slim，依赖层与代码层分开以命中缓存
 ├── .dockerignore            # 排除 .venv / .git / .env / docs / 测试产物
 ├── compose.yaml             # api + mysql 编排，命名卷持久化，healthcheck 控制启动顺序
@@ -503,9 +550,18 @@ Knowledge_Management/
 │       ├── auth.py          # 注册 / 登录
 │       ├── notes.py
 │       └── tags.py
+├── frontend/                # Streamlit 前端（依赖单独一份，不进 API 镜像）
+│   ├── app.py               # 页面：登录注册 + 列表/详情两栏；写操作全走 st.form
+│   ├── api_client.py        # requests 封装，8 个接口统一收敛成 ApiError
+│   └── requirements-frontend.txt
+├── tests/                   # pytest 用例 49 条
+│   ├── conftest.py          # session 探活、双用户登录客户端、make_note 工厂与清理
+│   ├── test_security.py     # 13 条单元测试：hash / verify / JWT 编解码
+│   ├── test_notes_api.py    # 28 条接口集成测试（单身份）
+│   └── test_authz.py        # 8 条越权测试（双身份）
+├── pytest.ini               # testpaths=tests + pythonpath=.
 ├── scripts/
-│   ├── test_api.py          # 单身份接口自测，34 条断言（需先启动服务）
-│   └── test_authz.py        # 双身份越权测试，15 条断言
+│   └── probe_api.py         # 接口响应探针：打印原始 status / JSON，不做断言
 └── .env                     # 不提交
 ```
 
@@ -665,7 +721,7 @@ Note.tags.any(Tag.name == tag)
 
 加 `id DESC` 让排序变成**全序**，顺序不再由执行计划决定。
 
-值得记一笔的是**这种缺陷测不出来**：MySQL 上"未定义顺序"往往恰好等于主键顺序，你写不出一条能稳定复现的红。所以它只能靠"加约束"消除，不能靠"加断言"验证——`test_api.py` 里的分页断言只能证明"现在不重叠"，证明不了"当初为什么会重叠"。
+值得记一笔的是**这种缺陷测不出来**：MySQL 上"未定义顺序"往往恰好等于主键顺序，你写不出一条能稳定复现的红。所以它只能靠"加约束"消除，不能靠"加断言"验证——`test_notes_api.py` 里的分页断言只能证明"现在不重叠"，证明不了"当初为什么会重叠"。
 
 ### 18. 列表查询用 `load_only` 跳过 `content`
 
@@ -701,9 +757,9 @@ select(Note).options(load_only(
 | `LIKE '%kw%'` 前缀通配，索引失效 | 数据量大后搜索全表扫描 | 引入全文索引 / 搜索引擎 |
 | `OFFSET` 深分页越翻越慢 | 第 1000 页需扫描前 2 万行 | 换游标分页（`WHERE id < 上一页最后一条 id`） |
 | 孤儿标签不回收 | 清空标签后 `tags` 表留下零引用记录 | 由 `GET /tags` 暴露 + 定期清理任务 |
-| 测试脚本每次跑都留下新数据 | `test_api.py` 每跑一次，多一个 `zz_api_reg_<时间戳>` 用户和一个 `zz_new_<时间戳>` 孤儿标签；笔记本身能删干净 | 注册成功路径**必须**用全新用户名，固定名永远走 409、测不到；标签同理。手动执行下方 SQL 清理 |
-| 测试脚本不是 pytest | 49 条断言靠 `print` 输出，无 fixture、无参数化、用例共享同一个数据库 | 需要"3 个用户 × 5 个接口"这类组合时再迁移，`@pytest.mark.parametrize` 能把 15 条压成 5 行 |
-| 测试账号与密码硬编码在脚本里 | 换环境或改密码就得改代码；密码明文进仓库 | 学习项目可接受；正经项目应走环境变量或 fixture |
+| 测试每次跑都留下新数据 | `tests/test_notes_api.py` 每跑一次，多一个 `zz_api_reg_<时间戳>` 用户和一个 `zz_new_<时间戳>` 孤儿标签；笔记本身能删干净 | 注册成功路径**必须**用全新用户名，固定名永远走 409、测不到；标签同理。手动执行下方 SQL 清理 |
+| 集成测试依赖外部服务 | 36 条集成用例要求真实 uvicorn + MySQL 已就绪；忘了起服务时 `anon_client` 直接 `pytest.exit(1)`，单元测试也跟着跑不了 | 接 CI 时用 `docker compose up -d` 起服务再跑；只跑单元测试时显式指定 `tests/test_security.py` |
+| 测试账号与密码硬编码在 `tests/conftest.py` 里 | 换环境或改密码就得改代码；密码明文进仓库 | 学习项目可接受；正经项目应走环境变量或 fixture |
 | 覆盖率 100% 含 4 处 `pragma` 排除 | "测不到的分支"实际有 4 条，只有读代码或读「测试与覆盖率」才知道 | 并发注册那条可用 `asyncio.gather` 试着撞一次，但赌不中时测试照样通过，收益低 |
 | token 签发后无法主动失效 | 退出登录或改密码后，旧 token 在 60 分钟内仍有效 | 加黑名单（存 Redis）或短期 access + refresh token 双 token |
 | 500 的响应体是固定文案 | 客户端看到的信息量为零，定位问题只能翻服务端日志 | 需要时在响应里带 `trace_id`，与日志关联 |
@@ -712,7 +768,7 @@ select(Note).options(load_only(
 
 ### 清理测试残留
 
-跑完 `test_api.py` 后如果在意 `users` / `tags` 表的干净程度，在 `knowledge_management` 库里执行：
+跑完 pytest 后如果在意 `users` / `tags` 表的干净程度，在 `knowledge_management` 库里执行：
 
 ```sql
 -- 注册成功用例必须先占用一个全新用户名，故每跑一次产生一个
@@ -734,7 +790,8 @@ DELETE FROM tags WHERE name LIKE 'zz\_new\_%' OR name LIKE 'zz\_dup\_%';
 - [x] 第 10 周：数据模型、迁移、六个 CRUD 接口 + 标签计数
 - [x] 第 11 周：用户注册 / 登录、bcrypt 密码哈希、JWT 鉴权，替换 `get_current_user_id`；所有权校验抽成依赖；全局异常处理与统一错误响应
 - [x] 第 12 周：Dockerfile + docker-compose（MySQL + 应用），已部署到腾讯云轻量（2核4G / Ubuntu 24.04），公网可访问
-- [ ] 第 13 周：Streamlit 前端
+- [x] 第 13 周：Streamlit 前端（登录注册、列表与详情、增删改查与标签），`load_only` 列表查询优化
+- [ ] 第 14 周：pytest 单元测试 + 集成测试迁移、README 补全、架构图、阶段 1 验收
 
 ---
 
@@ -747,9 +804,10 @@ DELETE FROM tags WHERE name LIKE 'zz\_new\_%' OR name LIKE 'zz\_dup\_%';
 - 一次性脚本结尾要 `await engine.dispose()`，否则 Windows 上会刷
   `RuntimeError: Event loop is closed`（aiomysql 连接对象 GC 时触发）。uvicorn 下不会出现。
 - 异步 ORM 必须设 `expire_on_commit=False`，否则 commit 后再读属性会抛 `MissingGreenlet`。
-- `scripts/test_api.py` 的**退出码约定**：`0` = 34 条全过；`1` = 有用例失败，或服务根本没启动。
-  `scripts/test_authz.py` 是同一套约定（15 条）。两者都可以直接接在 `&&` 链后面或丢进 CI。
-  脚本开头先探 `/health`，分两段判断：`try/except httpx.TransportError` 管传输层（连不上、超时），
+- **pytest 的退出码约定**：`0` = 全部通过；`1` = 有用例失败；`5` = 一条也没收集到（比如 `-k` 写错）。
+  服务没起时 `conftest.py` 的 `anon_client` 直接 `pytest.exit(..., returncode=1)`，同样是 `1`。
+  可以直接接在 `&&` 链后面或丢进 CI。
+  探活在 fixture 里分两段判断：`try/except httpx.TransportError` 管传输层（连不上、超时），
   紧跟 `if r.status_code != 200` 管应用层（连上了但服务状态不对）。只看前者会漏掉"路由丢了但端口还通"的情况。
 - 验退出码时**别接管道**：`python x.py | tail` 之后 `$?` 取的是 `tail` 的状态，永远是 0。
   要么先 `> log 2>&1` 再 `echo $?`，要么 `set -o pipefail`。

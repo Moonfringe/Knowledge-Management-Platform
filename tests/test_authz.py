@@ -3,7 +3,7 @@
 A = 资源所有者（user_client，zz_api_user）
 B = 入侵者（other_client，zz_api_other）
 
-迁移自 scripts/test_authz.py（原 check() 脚本）。
+由早期的 check() 脚本迁移而来（旧脚本已删除）。
 """
 
 import pytest
